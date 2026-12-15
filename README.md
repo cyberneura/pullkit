@@ -125,6 +125,13 @@ are printed as they arrive, each with the repository's name in front. The comman
 pullkit's own process group, so a Ctrl-C typed at a terminal that pullkit's output is piped
 through still reaches them; a job runner that signals only pullkit's pid ends pullkit alone.
 
+Once every repository is done, just before the summary, `pullkit sync` writes every `git pull`
+and build that did not exit with status 0 to stderr, with the repository's name, the command, and its exit status (`exit N`,
+`terminated by signal`, or why it never reached one, such as the pull's timeout). This happens on
+the screen and in a pipe alike, so a cron job that discards stdout still gets the failures. A
+repository that was skipped, or whose status check failed, ran no such command and is not listed.
+pullkit exits with status 1 whenever a repository failed.
+
 The GUI shows the same panes in a grid under the repository list. Quitting the GUI, by closing
 the window or with Cmd+Q, asks the running commands to stop, waits three seconds, and kills what
 is still running.

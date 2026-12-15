@@ -435,6 +435,7 @@ mod tests {
             pull_output: None,
             build_output: None,
             message: String::new(),
+            failed_command: None,
         }
     }
 

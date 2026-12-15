@@ -243,6 +243,9 @@ git remote add origin "ssh://git@10.255.255.1:22/nope.git"
 - **Do not read state back from the `difference` wording.** `RepoCommits.relation`
   (`same` / `behind` / `ahead` / `diverged`) is the source of truth, and `difference` is the
   human-facing text. Both color coding and "Select all outdated" look at relation.
+  Likewise for a sync, `SyncResult.failed_command` (the pull or build command and its exit
+  status) is the source of truth, and `message` is the human-facing text. The stderr report of
+  `pullkit sync` reads `failed_command`; skips and failed status checks leave it `None`.
 - **When counting columns, use terminal cells, not character counts.** Use `display_width` /
   `truncate_to_width` / `pad_to_width`, and do not handle widths with `chars().count()` or `{:<20}`.
   Japanese text and emoji are rendered in 2 cells, so counting characters makes lines wrap and break

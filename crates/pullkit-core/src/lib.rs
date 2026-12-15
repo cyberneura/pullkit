@@ -134,6 +134,24 @@ pub struct SyncResult {
     pub pull_output: Option<String>,
     pub build_output: Option<String>,
     pub message: String,
+    /// The pull or build that ended the sync of this repository without
+    /// success. A skip or a failed status check ran no such command.
+    pub failed_command: Option<FailedCommand>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FailedCommand {
+    pub command: String,
+    /// `exit N`, `terminated by signal`, or why the command never reached an
+    /// exit status (it could not be started or waited for, or was killed at
+    /// its timeout).
+    pub status: String,
+}
+
+const PULL_ARGS: [&str; 3] = ["pull", "origin", "HEAD"];
+
+fn pull_command() -> String {
+    format!("git {}", PULL_ARGS.join(" "))
 }
 
 pub fn config_path() -> Result<PathBuf> {
@@ -1219,7 +1237,7 @@ where
     log("pulling from origin".into());
     let pull = match git_offline(
         &repo.path,
-        &["pull", "origin", "HEAD"],
+        &PULL_ARGS,
         Some(PULL_TIMEOUT),
         isolation,
         &mut |line| log(line),
@@ -1228,7 +1246,9 @@ where
         Err(error) => {
             let message = format!("git pull did not run to completion: {error:#}");
             log(format!("ERROR {message}"));
-            return result(repo, SyncOutcome::PullFailed, branch, message);
+            let mut item = result(repo, SyncOutcome::PullFailed, branch, message);
+            item.failed_command = Some(failed(&pull_command(), format!("{error:#}")));
+            return item;
         }
     };
     if !pull.status.success() {
@@ -1236,6 +1256,7 @@ where
         log(format!("ERROR {message}"));
         let mut item = result(repo, SyncOutcome::PullFailed, branch, message);
         item.pull_output = Some(pull.text);
+        item.failed_command = Some(failed(&pull_command(), exit_label(pull.status)));
         return item;
     }
 
@@ -1253,10 +1274,11 @@ where
         ) {
             Ok(output) => output,
             Err(error) => {
-                let message = format!("could not start build: {error:#}");
+                let message = format!("build did not run to completion: {error:#}");
                 log(format!("ERROR {message}"));
                 let mut item = result(repo, SyncOutcome::BuildFailed, branch, message);
                 item.pull_output = Some(pull.text);
+                item.failed_command = Some(failed(command, format!("{error:#}")));
                 return item;
             }
         };
@@ -1266,6 +1288,7 @@ where
             let mut item = result(repo, SyncOutcome::BuildFailed, branch, message);
             item.pull_output = Some(pull.text);
             item.build_output = Some(build.text);
+            item.failed_command = Some(failed(command, exit_label(build.status)));
             return item;
         }
         let message = "sync completed".to_owned();
@@ -1366,6 +1389,14 @@ fn result(
         pull_output: None,
         build_output: None,
         message,
+        failed_command: None,
+    }
+}
+
+fn failed(command: &str, status: String) -> FailedCommand {
+    FailedCommand {
+        command: command.to_owned(),
+        status,
     }
 }
 
@@ -2110,6 +2141,117 @@ mod tests {
         assert!(results
             .iter()
             .all(|result| matches!(result.outcome, SyncOutcome::StatusFailed)));
+        assert!(
+            results.iter().all(|result| result.failed_command.is_none()),
+            "a status check runs no pull or build to report"
+        );
+    }
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = env::temp_dir().join(format!("pullkit-{label}-{unique}"));
+        fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    fn run_git(directory: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=pullkit",
+                "-c",
+                "user.email=pullkit@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(directory)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "git {args:?} failed in {}",
+            directory.display()
+        );
+    }
+
+    /// A clean repository on `main` with one commit, whose `origin` is `remote`.
+    fn repository_on_main(root: &Path, name: &str, remote: &str) -> PathBuf {
+        let path = root.join(name);
+        fs::create_dir_all(&path).unwrap();
+        run_git(&path, &["init", "-q", "-b", "main"]);
+        run_git(&path, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        run_git(&path, &["remote", "add", "origin", remote]);
+        path
+    }
+
+    #[test]
+    fn names_the_command_and_exit_status_that_failed_a_sync() {
+        // Arrange
+        let _serial = shared();
+        let root = scratch_dir("failed-commands");
+        let remote = root.join("remote.git");
+        fs::create_dir_all(&remote).unwrap();
+        run_git(&remote, &["init", "-q", "--bare", "-b", "main"]);
+        let remote = remote.to_string_lossy().into_owned();
+        let built = repository_on_main(&root, "built", &remote);
+        run_git(&built, &["push", "-q", "origin", "main"]);
+        run_git(&root, &["clone", "-q", &remote, "broken"]);
+        let broken = root.join("broken");
+        let unreachable = root.join("missing.git").to_string_lossy().into_owned();
+        let unpulled = repository_on_main(&root, "unpulled", &unreachable);
+        run_git(&root, &["clone", "-q", &remote, "killed"]);
+        let killed = root.join("killed");
+        let repos = vec![
+            RepoConfig {
+                name: "built".into(),
+                path: built,
+                build_command: Some("true".into()),
+            },
+            RepoConfig {
+                name: "broken".into(),
+                path: broken,
+                build_command: Some("exit 3".into()),
+            },
+            RepoConfig {
+                name: "unpulled".into(),
+                path: unpulled,
+                build_command: Some("true".into()),
+            },
+            RepoConfig {
+                name: "killed".into(),
+                path: killed,
+                build_command: Some("kill -9 $$".into()),
+            },
+        ];
+
+        // Act
+        let results = sync_repos(&repos, 4, Isolation::SharedGroup, |_| {});
+
+        // Assert
+        assert!(matches!(results[0].outcome, SyncOutcome::Succeeded));
+        assert!(results[0].failed_command.is_none());
+        assert!(matches!(results[1].outcome, SyncOutcome::BuildFailed));
+        let build = results[1].failed_command.as_ref().unwrap();
+        assert_eq!(build.command, "exit 3");
+        assert_eq!(build.status, "exit 3");
+        assert!(matches!(results[2].outcome, SyncOutcome::PullFailed));
+        let pull = results[2].failed_command.as_ref().unwrap();
+        assert_eq!(pull.command, "git pull origin HEAD");
+        assert!(
+            pull.status.starts_with("exit ") && pull.status != "exit 0",
+            "{}",
+            pull.status
+        );
+        assert!(matches!(results[3].outcome, SyncOutcome::BuildFailed));
+        let killed = results[3].failed_command.as_ref().unwrap();
+        assert_eq!(killed.status, "terminated by signal");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
