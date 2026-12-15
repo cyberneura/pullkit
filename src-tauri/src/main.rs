@@ -353,6 +353,9 @@ fn run_sync(repos: Vec<RepoConfig>, concurrency: usize) -> Result<()> {
         pullkit_core::stop_leftover_commands(Duration::from_secs(3));
         (results, false)
     };
+    // Before the summary: `print_line` exits once stdout's reader is gone, and
+    // that must not take the report on stderr with it.
+    report_failed_commands(&results);
     print_summary(&results);
     let not_started = count - results.len();
     if aborted && not_started > 0 {
@@ -872,6 +875,46 @@ fn print_summary(results: &[SyncResult]) {
     }
 }
 
+/// Repeats the pulls and builds that did not exit with status 0 on stderr, so
+/// a cron job or a script that sends stdout elsewhere still sees them.
+fn report_failed_commands(results: &[SyncResult]) {
+    let lines = failed_command_lines(results);
+    if lines.is_empty() {
+        return;
+    }
+    // A closed stderr leaves nobody to tell, and the exit status still says
+    // the sync failed.
+    let mut stderr = io::stderr().lock();
+    for line in lines {
+        let _ = writeln!(stderr, "{line}");
+    }
+    let _ = stderr.flush();
+}
+
+fn failed_command_lines(results: &[SyncResult]) -> Vec<String> {
+    let failures: Vec<_> = results
+        .iter()
+        .filter_map(|result| Some((result, result.failed_command.as_ref()?)))
+        .collect();
+    if failures.is_empty() {
+        return Vec::new();
+    }
+    let count = failures.len();
+    let mut lines = vec![format!(
+        "\npullkit: {count} command{} did not exit with status 0",
+        if count == 1 { "" } else { "s" }
+    )];
+    lines.extend(failures.into_iter().map(|(result, failed)| {
+        format!(
+            "  {} {} ({})",
+            pad_to_width(&result.name, NAME_WIDTH),
+            failed.command,
+            failed.status
+        )
+    }));
+    lines
+}
+
 /// Whether the page should select the outdated repositories on its own. The
 /// page asks for this rather than being told at build time, so that an edit to
 /// the configuration takes effect on the next reload.
@@ -1040,6 +1083,66 @@ fn set_dock_icon() {}
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn sync_result(name: &str, outcome: SyncOutcome, failed: Option<(&str, &str)>) -> SyncResult {
+        SyncResult {
+            name: name.into(),
+            path: PathBuf::from(name),
+            outcome,
+            branch: Some("main".into()),
+            pull_output: None,
+            build_output: None,
+            message: String::new(),
+            failed_command: failed.map(|(command, status)| pullkit_core::FailedCommand {
+                command: command.into(),
+                status: status.into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn lists_only_the_commands_that_did_not_exit_with_status_0() {
+        // Arrange
+        let results = vec![
+            sync_result("ok", SyncOutcome::Succeeded, None),
+            sync_result("dirty", SyncOutcome::SkippedDirty, None),
+            sync_result(
+                "pull",
+                SyncOutcome::PullFailed,
+                Some(("git pull origin HEAD", "exit 1")),
+            ),
+            sync_result(
+                "日本語",
+                SyncOutcome::BuildFailed,
+                Some(("make", "terminated by signal")),
+            ),
+        ];
+
+        // Act
+        let lines = failed_command_lines(&results);
+
+        // Assert
+        assert_eq!(
+            lines,
+            vec![
+                "\npullkit: 2 commands did not exit with status 0".to_owned(),
+                format!("  pull{} git pull origin HEAD (exit 1)", " ".repeat(16)),
+                format!("  日本語{} make (terminated by signal)", " ".repeat(14)),
+            ]
+        );
+    }
+
+    #[test]
+    fn writes_nothing_when_every_command_succeeded() {
+        // Arrange
+        let results = vec![sync_result("ok", SyncOutcome::Succeeded, None)];
+
+        // Act
+        let lines = failed_command_lines(&results);
+
+        // Assert
+        assert!(lines.is_empty());
+    }
 
     #[test]
     fn license_flag_parses_alone() {
