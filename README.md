@@ -7,6 +7,22 @@ Website: https://www.cyberneura.com/app/pullkit
 - **CLI** (default): list repo status, sync eligible repos
 - **GUI** (`--gui`): Tauri-based graphical interface
 
+![Opening the list, selecting the outdated repositories with "o" and syncing them](docs/images/demo.gif)
+
+## What it can do
+
+**[See every feature with screenshots →](docs/features.md)**
+
+- **Every repository on one screen.** The latest local and remote commit dates, and the difference in words
+  (`2 days behind`, `diverged by 5 days`, `unavailable`). Rows fill in as their fetches come back.
+- **Select only what is behind.** `o` selects the repositories that a pull would simply bring up to date.
+  Diverged ones are left out.
+- **Pull and build in parallel.** Four at a time by default, with your build command after each pull, and one pane
+  per worker showing its output.
+- **Unsafe pulls are skipped.** Uncommitted changes or a branch other than `main` / `master` means no pull.
+- **Scripts and cron.** `pullkit sync`, a plain table when piped, failures on stderr and exit status 1.
+- **No password prompts.** git and ssh never stop to ask; a fetch that hangs is stopped after 60 seconds.
+
 ## Install
 
 macOS on Apple Silicon, through Homebrew:
